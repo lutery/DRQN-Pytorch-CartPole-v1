@@ -28,17 +28,29 @@ class Q_net(nn.Module):
         self.state_space = state_space
         self.action_space = action_space
 
+        # 通过状态空间去预测动作价值
+        # 中间加了一个LSTM
         self.Linear1 = nn.Linear(self.state_space, self.hidden_space)
         self.lstm    = nn.LSTM(self.hidden_space,self.hidden_space, batch_first=True)
         self.Linear2 = nn.Linear(self.hidden_space, self.action_space)
 
     def forward(self, x, h, c):
-        x = F.relu(self.Linear1(x))
-        x, (new_h, new_c) = self.lstm(x,(h,c))
-        x = self.Linear2(x)
-        return x, new_h, new_c
+        x = F.relu(self.Linear1(x)) # 提取环境特征
+        x, (new_h, new_c) = self.lstm(x,(h,c)) # 通过LSTM进一步处理特征
+        x = self.Linear2(x) # 输出每个动作的价值
+        return x, new_h, new_c # 返回动作价值和LSTM的隐藏状态
 
     def sample_action(self, obs, h,c, epsilon):
+        '''
+        动作采样，要么是随机动作，要么是贪婪动作
+        然后返回新的隐藏状态
+        
+        :param self: Description
+        :param obs: Description
+        :param h: Description
+        :param c: Description
+        :param epsilon: Description
+        '''
         output = self.forward(obs, h,c)
 
         if random.random() < epsilon:
@@ -47,6 +59,7 @@ class Q_net(nn.Module):
             return output[0].argmax().item(), output[1] , output[2]
     
     def init_hidden_state(self, batch_size, training=None):
+        # 初始化隐藏状态，全零初始化
 
         assert training is not None, "training step parameter should be dtermined"
 
@@ -62,11 +75,11 @@ class EpisodeMemory():
                        max_epi_num=100, max_epi_len=500,
                        batch_size=1,
                        lookup_step=None):
-        self.random_update = random_update # if False, sequential update
-        self.max_epi_num = max_epi_num
-        self.max_epi_len = max_epi_len
+        self.random_update = random_update # if False, sequential update，如果为True则随机截取片段；如果为False则传入整个序列
+        self.max_epi_num = max_epi_num # 最大回合数
+        self.max_epi_len = max_epi_len # 最大回合长度，用于采样时的步数限制
         self.batch_size = batch_size
-        self.lookup_step = lookup_step
+        self.lookup_step = lookup_step # 采样时的步数长度
 
         if (random_update is False) and (self.batch_size > 1):
             sys.exit('It is recommend to use 1 batch for sequential update, if you want, erase this code block and modify code')
@@ -81,15 +94,18 @@ class EpisodeMemory():
 
         ##################### RANDOM UPDATE ############################
         if self.random_update: # Random upodate
+            # 从经验回放池中随机采样batch_size个回合
             sampled_episodes = random.sample(self.memory, self.batch_size)
             
             check_flag = True # check if every sample data to train is larger than batch size
             min_step = self.max_epi_len
 
             for episode in sampled_episodes:
+                # 确认每个采样的回合长度的最小值
                 min_step = min(min_step, len(episode)) # get minimum step from sampled episodes
 
             for episode in sampled_episodes:
+                # 从每个采样的回合中采样lookup_step长度的数据，截取，而不是传入全部的数据
                 if min_step > self.lookup_step: # sample buffer with lookup_step size
                     idx = np.random.randint(0, len(episode)-self.lookup_step+1)
                     sample = episode.sample(random_update=self.random_update, lookup_step=self.lookup_step, idx=idx)
@@ -103,7 +119,8 @@ class EpisodeMemory():
         else: # Sequential update
             idx = np.random.randint(0, len(self.memory))
             sampled_buffer.append(self.memory[idx].sample(random_update=self.random_update))
-
+        
+        # 返回采样的数据和序列长度
         return sampled_buffer, len(sampled_buffer[0]['obs']) # buffers, sequence_length
 
     def __len__(self):
@@ -161,6 +178,7 @@ def train(q_net=None, target_q_net=None, episode_memory=None,
     assert device is not None, "None Device input: device should be selected."
 
     # Get batch from replay buffer
+    # 采样一批数据，连续的序列数据
     samples, seq_len = episode_memory.sample()
 
     observations = []
@@ -169,6 +187,7 @@ def train(q_net=None, target_q_net=None, episode_memory=None,
     next_observations = []
     dones = []
 
+    # 提取每个采样回合的数据
     for i in range(batch_size):
         observations.append(samples[i]["obs"])
         actions.append(samples[i]["acts"])
@@ -176,6 +195,7 @@ def train(q_net=None, target_q_net=None, episode_memory=None,
         next_observations.append(samples[i]["next_obs"])
         dones.append(samples[i]["done"])
 
+    # 转换为张量
     observations = np.array(observations)
     actions = np.array(actions)
     rewards = np.array(rewards)
@@ -188,22 +208,25 @@ def train(q_net=None, target_q_net=None, episode_memory=None,
     next_observations = torch.FloatTensor(next_observations.reshape(batch_size,seq_len,-1)).to(device)
     dones = torch.FloatTensor(dones.reshape(batch_size,seq_len,-1)).to(device)
 
+    # 初始化目标Q网络的隐藏状态
     h_target, c_target = target_q_net.init_hidden_state(batch_size=batch_size, training=True)
 
+    # 计算目标Q值，这里的Q值是每个动作的价值
     q_target, _, _ = target_q_net(next_observations, h_target.to(device), c_target.to(device))
 
-    q_target_max = q_target.max(2)[0].view(batch_size,seq_len,-1).detach()
-    targets = rewards + gamma*q_target_max*dones
+    q_target_max = q_target.max(2)[0].view(batch_size,seq_len,-1).detach() # 取最大动作价值
+    targets = rewards + gamma*q_target_max*dones # 计算目标Q值
 
 
-    h, c = q_net.init_hidden_state(batch_size=batch_size, training=True)
-    q_out, _, _ = q_net(observations, h.to(device), c.to(device))
-    q_a = q_out.gather(2, actions)
+    h, c = q_net.init_hidden_state(batch_size=batch_size, training=True) # 初始化Q网络的隐藏状态
+    q_out, _, _ = q_net(observations, h.to(device), c.to(device)) # 计算当前Q值
+    q_a = q_out.gather(2, actions) # 取所选动作的Q值
 
     # Multiply Importance Sampling weights to loss        
-    loss = F.smooth_l1_loss(q_a, targets)
+    loss = F.smooth_l1_loss(q_a, targets) # 计算损失函数
     
     # Update Network
+    # 优化网络，看起来就是加了一个LSTM的DQN
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
@@ -244,8 +267,8 @@ if __name__ == "__main__":
     batch_size = 8
     learning_rate = 1e-3
     buffer_len = int(100000)
-    min_epi_num = 16 # Start moment to train the Q network
-    episodes = 650
+    min_epi_num = 16 # Start moment to train the Q network 在训练前，经验回放池中至少要有这么多回合的数据
+    episodes = 650 # 限制最大训练回合数
     print_per_iter = 20
     target_update_period = 4
     eps_start = 0.1
@@ -263,6 +286,7 @@ if __name__ == "__main__":
     
 
     # Create Q functions
+    # 创建Q网络和目标Q网络
     Q = Q_net(state_space=env.observation_space.shape[0], 
               action_space=env.action_space.n).to(device)
     Q_target = Q_net(state_space=env.observation_space.shape[0], 
@@ -271,12 +295,13 @@ if __name__ == "__main__":
     Q_target.load_state_dict(Q.state_dict())
 
     # Set optimizer
-    score = 0
-    score_sum = 0
+    score = 0 # 每回合的奖励累计
+    score_sum = 0 # 用于打印的奖励累计
     optimizer = optim.Adam(Q.parameters(), lr=learning_rate)
 
     epsilon = eps_start
     
+    # 创建经验回放池
     episode_memory = EpisodeMemory(random_update=random_update, 
                                    max_epi_num=100, max_epi_len=600, 
                                    batch_size=batch_size, 
@@ -289,6 +314,7 @@ if __name__ == "__main__":
         done = False
         
         episode_record = EpisodeBuffer()
+        # m每次有游戏开始前都要初始化隐藏状态
         h, c = Q.init_hidden_state(batch_size=batch_size, training=False)
 
         for t in range(max_step):
@@ -305,12 +331,14 @@ if __name__ == "__main__":
             # make data
             done_mask = 0.0 if done else 1.0
 
+            # 每次执行一步动作后都存储到回放池中，存放的内容有：
+            # 当前观察值，动作，奖励，下一个观察值，是否结束
             episode_record.put([obs, a, r/100.0, obs_prime, done_mask])
 
             obs = obs_prime
             
-            score += r
-            score_sum += r
+            score += r # 每回合的奖励累计
+            score_sum += r # 用于打印的奖励累计
 
             if len(episode_memory) >= min_epi_num:
                 train(Q, Q_target, episode_memory, device, 
@@ -322,14 +350,18 @@ if __name__ == "__main__":
                     # Q_target.load_state_dict(Q.state_dict()) <- navie update
                     for target_param, local_param in zip(Q_target.parameters(), Q.parameters()): # <- soft update
                             target_param.data.copy_(tau*local_param.data + (1.0 - tau)*target_param.data)
-                
+            
+            # 如果游戏结束就跳出循环，开始下一个回合
             if done:
                 break
         
+        # 存储一回合的数据到经验回放池中
         episode_memory.put(episode_record)
         
+        # 逐步减少epsilon，减少随机动作的概率
         epsilon = max(eps_end, epsilon * eps_decay) #Linear annealing
 
+        # 打印训练信息并保存模型
         if i % print_per_iter == 0 and i!=0:
             print("n_episode :{}, score : {:.1f}, n_buffer : {}, eps : {:.1f}%".format(
                                                             i, score_sum/print_per_iter, len(episode_memory), epsilon*100))
